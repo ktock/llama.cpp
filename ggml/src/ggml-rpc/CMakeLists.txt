@@ -1,5 +1,16 @@
 message(STATUS "Using RPC backend")
 
+if (EMSCRIPTEN)
+    # connections are provided by the embedding JavaScript over WebRTC
+    ggml_add_backend_library(ggml-rpc
+                             ggml-rpc.cpp
+                             log.cpp
+                             transport-peer.cpp
+                            )
+    message(STATUS "  WebRTC transport enabled")
+    return()
+endif()
+
 ggml_add_backend_library(ggml-rpc
                          ggml-rpc.cpp
                          log.cpp

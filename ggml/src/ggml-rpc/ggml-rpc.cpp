@@ -27,6 +27,17 @@
 
 namespace fs = std::filesystem;
 
+#ifdef __EMSCRIPTEN__
+// Tensor cache provided by the embedding JavaScript (e.g. IndexedDB in browsers)
+extern "C" {
+    int cache_get(void *, int, void *, int, int);
+    void cache_put(void *, int, void *, int);
+}
+
+// SET_TENSOR data is received and cached in chunks of this size to bound memory usage
+static constexpr size_t SET_TENSOR_CHUNK_SIZE = 100ull * 1024ull * 1024ull; // 100 MiB
+#endif
+
 // macro for nicer error messages on server crash
 #define RPC_STATUS_ASSERT(x) if (!(x)) GGML_ABORT("Remote RPC server crashed or returned malformed response")
 
@@ -115,7 +126,11 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
 }
 
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
+#ifdef __EMSCRIPTEN__
+const size_t HASH_THRESHOLD = 1 * 1024 * 1024;
+#else
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
+#endif
 
 // Maximum number of graphs cached per device; client and server must use the same value
 // so that both sides clear their caches at the same point in the message stream
@@ -205,6 +220,9 @@ struct rpc_msg_set_tensor_hash_req {
     rpc_tensor tensor;
     uint64_t offset;
     uint64_t hash;
+#ifdef __EMSCRIPTEN__
+    uint64_t size; // the cache stores the data in chunks so the size is needed for lookup
+#endif
 };
 
 struct rpc_msg_set_tensor_hash_rsp {
@@ -359,6 +377,12 @@ static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
 }
 
 static bool parse_endpoint(const std::string & endpoint, std::string & host, int & port) {
+#ifdef __EMSCRIPTEN__
+    // the endpoint is a peer ID (empty for servers as the ID is managed by JS)
+    host = endpoint;
+    port = 0;
+    return true;
+#endif
     size_t pos = endpoint.find(':');
     if (pos == std::string::npos) {
         return false;
@@ -387,6 +411,22 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
     }
     return sock->flush();
 }
+
+#ifdef __EMSCRIPTEN__
+// Same as send_rpc_cmd but request_data is | header | payload |, sent without concatenating them
+static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * header, size_t header_size,
+                                 const void * payload, size_t payload_size) {
+    uint8_t cmd_byte = cmd;
+    uint64_t input_size = header_size + payload_size;
+    if (!sock->send_data(&cmd_byte, sizeof(cmd_byte)) ||
+        !sock->send_data(&input_size, sizeof(input_size)) ||
+        !sock->send_data(header, header_size) ||
+        !sock->send_data(payload, payload_size)) {
+        return false;
+    }
+    return sock->flush();
+}
+#endif
 
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // RPC response: | response_size (8 bytes) | response_data (response_size bytes) |
@@ -503,6 +543,10 @@ public:
     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size);
     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size);
     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size);
+#ifdef __EMSCRIPTEN__
+    // payload is sent after input without copying; it must be valid until this returns
+    void send_payload(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size);
+#endif
 
     ggml_backend_event_t event_new(ggml_backend_dev_t dev);
     void event_free(ggml_backend_event_t event);
@@ -516,6 +560,16 @@ public:
     void start(const std::string & endpoint);
     void work();
 
+private:
+    struct rpc_msg;
+    bool submit(const std::shared_ptr<rpc_msg> & msg);
+    void process(const std::shared_ptr<rpc_msg> & msg);
+#ifdef __EMSCRIPTEN__
+    // messages are processed in the caller thread, see submit()
+    std::mutex inline_mutex;
+#endif
+public:
+
     ~rpc_dispatcher();
 
 private:
@@ -525,6 +579,8 @@ private:
         size_t                        input_size;
         void                        * output;
         size_t                        output_size;
+        const void                  * payload = nullptr;
+        size_t                        payload_size = 0;
         std::promise<void>            completion;
     };
     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
@@ -554,10 +610,26 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
     msg->input_size = input_size;
     msg->output = nullptr;
     msg->output_size = 0;
-    GGML_ASSERT(queue.push(msg));
+    GGML_ASSERT(submit(msg));
     auto future = msg->completion.get_future();
     future.wait();
 }
+
+#ifdef __EMSCRIPTEN__
+void rpc_dispatcher::send_payload(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size) {
+    auto msg = std::make_shared<rpc_msg>();
+    msg->cmd = cmd;
+    msg->input = input;
+    msg->input_size = input_size;
+    msg->output = nullptr;
+    msg->output_size = 0;
+    msg->payload = payload;
+    msg->payload_size = payload_size;
+    GGML_ASSERT(submit(msg));
+    auto future = msg->completion.get_future();
+    future.wait();
+}
+#endif
 
 void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size) {
     auto msg = std::make_shared<rpc_msg>();
@@ -566,7 +638,7 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
     msg->input_size = input_size;
     msg->output = nullptr;
     msg->output_size = 0;
-    GGML_ASSERT(queue.push(msg));
+    GGML_ASSERT(submit(msg));
 }
 
 void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
@@ -576,7 +648,7 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
     msg->input_size = input_size;
     msg->output = output;
     msg->output_size = output_size;
-    GGML_ASSERT(queue.push(msg));
+    GGML_ASSERT(submit(msg));
     auto future = msg->completion.get_future();
     future.wait();
 }
@@ -588,7 +660,7 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
     msg->input_size = input_size;
     msg->output = output;
     msg->output_size = output_size;
-    GGML_ASSERT(queue.push(msg));
+    GGML_ASSERT(submit(msg));
 }
 
 ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
@@ -596,7 +668,7 @@ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
     ev->msg = std::make_shared<rpc_msg>();
     ev->msg->cmd = RPC_CMD_NONE;
     ev->sf = ev->msg->completion.get_future().share();
-    GGML_ASSERT(queue.push(ev->msg));
+    GGML_ASSERT(submit(ev->msg));
     return new ggml_backend_event {
         /* .device  = */ dev,
         /* .context = */ ev,
@@ -618,14 +690,14 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
     ev->msg = std::make_shared<rpc_msg>();
     ev->msg->cmd = RPC_CMD_NONE;
     ev->sf = ev->msg->completion.get_future().share();
-    GGML_ASSERT(queue.push(ev->msg));
+    GGML_ASSERT(submit(ev->msg));
 }
 
 void rpc_dispatcher::synchronize() {
     // to ensure all messages are processed, submit dummy message and wait for it to complete
     auto msg = std::make_shared<rpc_msg>();
     msg->cmd = RPC_CMD_NONE;
-    GGML_ASSERT(queue.push(msg));
+    GGML_ASSERT(submit(msg));
     msg->completion.get_future().wait();
 }
 
@@ -657,7 +729,50 @@ void rpc_dispatcher::start(const std::string & endpoint) {
     }
     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
     running = true;
+#ifndef __EMSCRIPTEN__
     thread = std::thread(rpc_dispatcher_trampoline, this);
+#endif
+}
+
+// In browsers, the socket must be accessed from the thread that calls the RPC functions.
+// The JS-side connections are driven through calls proxied to the main browser thread and
+// proxying them from a separate dispatcher thread was observed to stall.
+bool rpc_dispatcher::submit(const rpc_msg_ptr & msg) {
+#ifdef __EMSCRIPTEN__
+    std::lock_guard<std::mutex> lock(inline_mutex);
+    process(msg);
+    return true;
+#else
+    return queue.push(msg);
+#endif
+}
+
+void rpc_dispatcher::process(const rpc_msg_ptr & msg_ptr) {
+    if (msg_ptr->cmd != RPC_CMD_NONE) {
+        LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
+                 rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+        const bool trace = rpc_log_debug_level() >= 3;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (msg_ptr->output) {
+            bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+            RPC_STATUS_ASSERT(status);
+#ifdef __EMSCRIPTEN__
+        } else if (msg_ptr->payload) {
+            bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+            RPC_STATUS_ASSERT(status);
+#endif
+        } else {
+            bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
+            RPC_STATUS_ASSERT(status);
+        }
+        if (trace) {
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
+            LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
+        }
+    } else {
+        LOG_DBG3("[%s] sync barrier\n", __func__);
+    }
+    msg_ptr->completion.set_value();
 }
 
 void rpc_dispatcher::work() {
@@ -675,26 +790,7 @@ void rpc_dispatcher::work() {
         } else if (!queue.pop(&msg_ptr)) {
             break;
         }
-        if (msg_ptr->cmd != RPC_CMD_NONE) {
-            LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
-                     rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
-            const bool trace = rpc_log_debug_level() >= 3;
-            const auto t0 = std::chrono::steady_clock::now();
-            if (msg_ptr->output) {
-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
-                RPC_STATUS_ASSERT(status);
-            } else {
-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
-                RPC_STATUS_ASSERT(status);
-            }
-            if (trace) {
-                const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
-                LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
-            }
-        } else {
-            LOG_DBG3("[%s] sync barrier\n", __func__);
-        }
-        msg_ptr->completion.set_value();
+        process(msg_ptr);
         last_cmd = std::chrono::steady_clock::now();
     }
 }
@@ -828,6 +924,25 @@ static void ggml_backend_rpc_buffer_memset_tensor(
     ctx->dispatcher->send(RPC_CMD_MEMSET_TENSOR, request, sizeof(*request));
 }
 
+#ifdef __EMSCRIPTEN__
+// input serialization format: | rpc_tensor | cache_flag (1 byte) | offset (8 bytes) | hash (8 bytes) | data (size bytes)
+static constexpr size_t SET_TENSOR_HEADER_SIZE = sizeof(rpc_tensor) + sizeof(uint8_t) + sizeof(uint64_t) + sizeof(uint64_t);
+
+static void serialize_set_tensor_header(uint8_t * p, const rpc_tensor & rpc_tensor, uint8_t cache_flag, uint64_t offset, uint64_t hash) {
+    memcpy(p, &rpc_tensor, sizeof(rpc_tensor)); p += sizeof(rpc_tensor);
+    memcpy(p, &cache_flag, sizeof(cache_flag)); p += sizeof(cache_flag);
+    memcpy(p, &offset,     sizeof(offset));     p += sizeof(offset);
+    memcpy(p, &hash,       sizeof(hash));
+}
+
+static std::shared_ptr<uint8_t> serialize_set_tensor(const rpc_tensor & rpc_tensor, uint8_t cache_flag, uint64_t offset, uint64_t hash, const void * data, size_t size, size_t & input_size) {
+    input_size = SET_TENSOR_HEADER_SIZE + size;
+    uint8_t * input = new uint8_t[input_size]();
+    serialize_set_tensor_header(input, rpc_tensor, cache_flag, offset, hash);
+    memcpy(input + SET_TENSOR_HEADER_SIZE, data, size);
+    return std::shared_ptr<uint8_t>(input, std::default_delete<uint8_t[]>());
+}
+#else
 // input serialization format: | rpc_tensor | cache_flag (1 byte) | offset (8 bytes) | data (size bytes)
 static std::shared_ptr<uint8_t> serialize_set_tensor(const rpc_tensor & rpc_tensor, uint8_t cache_flag, uint64_t offset, const void * data, size_t size, size_t & input_size) {
     input_size = sizeof(rpc_tensor) + sizeof(cache_flag) + sizeof(offset) + size;
@@ -839,6 +954,7 @@ static std::shared_ptr<uint8_t> serialize_set_tensor(const rpc_tensor & rpc_tens
     memcpy(p, data, size);
     return std::shared_ptr<uint8_t>(input, std::default_delete<uint8_t[]>());
 }
+#endif
 
 // the hash cache is meant for weights, so that a model reload can skip re-sending them.
 // compute-buffer inputs (the activations ggml_backend_sched copies between backends) must not
@@ -852,6 +968,9 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     rpc_tensor rpc_tensor = serialize_tensor(tensor);
     uint8_t cache_flag = 0;
+#ifdef __EMSCRIPTEN__
+    uint64_t hash = 0;
+#endif
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
              rpc_log_format_size(size).c_str());
     if (rpc_use_hash_cache(tensor, size)) {
@@ -859,6 +978,9 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
         request->tensor = rpc_tensor;
         request->offset = offset;
         request->hash = fnv_hash((const uint8_t*)data, size);
+#ifdef __EMSCRIPTEN__
+        request->size = size;
+#endif
         rpc_msg_set_tensor_hash_rsp response;
         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), &response, sizeof(response));
         LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
@@ -869,10 +991,20 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
         }
         // the server has no cache entry for this tensor - ask it to save one
         cache_flag = 1;
+#ifdef __EMSCRIPTEN__
+        hash = request->hash;
+#endif
     }
+#ifdef __EMSCRIPTEN__
+    // avoid copying the data as the memory is limited in browsers
+    auto header = std::shared_ptr<uint8_t>(new uint8_t[SET_TENSOR_HEADER_SIZE](), std::default_delete<uint8_t[]>());
+    serialize_set_tensor_header(header.get(), rpc_tensor, cache_flag, offset, hash);
+    ctx->dispatcher->send_payload(RPC_CMD_SET_TENSOR, header, SET_TENSOR_HEADER_SIZE, data, size);
+#else
     size_t input_size;
     auto input = serialize_set_tensor(rpc_tensor, cache_flag, offset, data, size, input_size);
     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, input, input_size);
+#endif
 }
 
 static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
@@ -1155,6 +1287,9 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
     rpc_tensor rpc_tensor = serialize_tensor(tensor);
     uint8_t cache_flag = 0;
+#ifdef __EMSCRIPTEN__
+    uint64_t hash = 0;
+#endif
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
              rpc_log_format_size(size).c_str());
     if (rpc_use_hash_cache(tensor, size)) {
@@ -1162,6 +1297,9 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
         request->tensor = rpc_tensor;
         request->offset = offset;
         request->hash = fnv_hash((const uint8_t*)data, size);
+#ifdef __EMSCRIPTEN__
+        request->size = size;
+#endif
         rpc_msg_set_tensor_hash_rsp response;
         // TODO: make this async
         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), &response, sizeof(response));
@@ -1173,9 +1311,16 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
         }
         // the server has no cache entry for this tensor - ask it to save one
         cache_flag = 1;
+#ifdef __EMSCRIPTEN__
+        hash = request->hash;
+#endif
     }
     size_t input_size;
+#ifdef __EMSCRIPTEN__
+    auto input = serialize_set_tensor(rpc_tensor, cache_flag, offset, hash, data, size, input_size);
+#else
     auto input = serialize_set_tensor(rpc_tensor, cache_flag, offset, data, size, input_size);
+#endif
     ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, input, input_size);
 }
 
@@ -1409,6 +1554,9 @@ public:
     bool buffer_clear(const rpc_msg_buffer_clear_req & request);
     bool memset_tensor(const rpc_msg_memset_tensor_req & request);
     bool set_tensor(const std::vector<uint8_t> & input);
+#ifdef __EMSCRIPTEN__
+    bool set_tensor_stream(socket_ptr sock);
+#endif
     bool set_tensor_2d(const std::vector<uint8_t> & input);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
@@ -1773,6 +1921,86 @@ bool rpc_server::set_tensor(const std::vector<uint8_t> & input) {
     return true;
 }
 
+#ifdef __EMSCRIPTEN__
+static void cache_key(char (&key)[34], uint64_t hash, uint64_t idx) {
+    snprintf(key, sizeof(key), "%016" PRIx64 ":%016" PRIx64, hash, idx);
+}
+
+// Receives the SET_TENSOR request directly from the socket in chunks to bound memory usage.
+// The data is also cached in chunks when cache_flag is set.
+bool rpc_server::set_tensor_stream(socket_ptr sock) {
+    sync_all_backends();
+    uint64_t input_size;
+    if (!sock->recv_data(&input_size, sizeof(input_size)) || input_size < SET_TENSOR_HEADER_SIZE) {
+        return false;
+    }
+    uint8_t header[SET_TENSOR_HEADER_SIZE];
+    if (!sock->recv_data(header, sizeof(header))) {
+        return false;
+    }
+    rpc_tensor in_tensor;
+    uint8_t    cache_flag;
+    uint64_t   offset;
+    uint64_t   hash;
+    const uint8_t * p = header;
+    memcpy(&in_tensor,  p, sizeof(in_tensor));  p += sizeof(in_tensor);
+    memcpy(&cache_flag, p, sizeof(cache_flag)); p += sizeof(cache_flag);
+    memcpy(&offset,     p, sizeof(offset));     p += sizeof(offset);
+    memcpy(&hash,       p, sizeof(hash));
+    const size_t size = input_size - SET_TENSOR_HEADER_SIZE;
+
+    struct ggml_init_params params {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_ptr { ggml_init(params) };
+    GGML_ASSERT(ctx_ptr != nullptr);
+    ggml_context * ctx = ctx_ptr.get();
+    ggml_tensor * tensor = deserialize_tensor(ctx, &in_tensor);
+    if (tensor == nullptr || tensor->buffer == nullptr) {
+        LOG_ERROR("[%s] error deserializing tensor\n", __func__);
+        return false;
+    }
+    LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s\n",
+            __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
+            rpc_log_format_size(size).c_str());
+
+    // sanitize tensor->data
+    {
+        const size_t p0 = (size_t) ggml_backend_buffer_get_base(tensor->buffer);
+        const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
+
+        if (in_tensor.data + offset < p0 || in_tensor.data + offset >= p1 || size > (p1 - in_tensor.data - offset)) {
+            LOG_ERROR("[%s] tensor data region (data=0x%" PRIx64 ", offset=%" PRIu64 ", size=%zu) out of buffer bounds [0x%zx, 0x%zx)\n",
+                           __func__, in_tensor.data, offset, size, p0, p1);
+            return false;
+        }
+    }
+
+    std::vector<uint8_t> buf;
+    uint64_t idx = 0;
+    for (size_t nr = 0; nr < size; nr += buf.size(), idx++) {
+        try {
+            buf.resize(std::min(size - nr, SET_TENSOR_CHUNK_SIZE));
+        } catch (const std::bad_alloc &) {
+            LOG_ERROR("[%s] failed to allocate buffer of size %zu\n", __func__, std::min(size - nr, SET_TENSOR_CHUNK_SIZE));
+            return false;
+        }
+        if (!sock->recv_data(buf.data(), buf.size())) {
+            return false;
+        }
+        ggml_backend_tensor_set(tensor, buf.data(), offset + nr, buf.size());
+        if (cache_flag) {
+            char key[34];
+            cache_key(key, hash, idx);
+            cache_put(key, sizeof(key) - 1, buf.data(), (int) buf.size());
+        }
+    }
+    return true;
+}
+#endif
+
 bool rpc_server::set_tensor_2d(const std::vector<uint8_t> & input) {
     sync_all_backends();
     // serialization format: | rpc_tensor | offset (8 bytes) | size (8 bytes) | n_copies (8 bytes) | stride (8 bytes) | data (size * n_copies bytes) |
@@ -1872,6 +2100,9 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         return false;
     }
 
+#ifdef __EMSCRIPTEN__
+    const size_t size = request.size;
+#else
     std::vector<uint8_t> cached_file;
     if (!get_cached_file(request.hash, cached_file)) {
         LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", hash: 0x%" PRIx64 ", cache miss\n",
@@ -1880,6 +2111,7 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         return true;
     }
     size_t size = cached_file.size();
+#endif
     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s, hash: 0x%" PRIx64 ", cache hit\n",
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
             rpc_log_format_size(size).c_str(), request.hash);
@@ -1897,7 +2129,28 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
             return false;
         }
     }
+#ifdef __EMSCRIPTEN__
+    std::vector<uint8_t> buf;
+    uint64_t idx = 0;
+    for (size_t nr = 0; nr < size; nr += buf.size(), idx++) {
+        try {
+            buf.resize(std::min(size - nr, SET_TENSOR_CHUNK_SIZE));
+        } catch (const std::bad_alloc &) {
+            LOG_ERROR("[%s] failed to allocate buffer of size %zu\n", __func__, std::min(size - nr, SET_TENSOR_CHUNK_SIZE));
+            return false;
+        }
+        char key[34];
+        cache_key(key, request.hash, idx);
+        if ((size_t) cache_get(key, sizeof(key) - 1, buf.data(), 0, (int) buf.size()) != buf.size()) {
+            LOG_DBG2("[%s] hash: 0x%" PRIx64 ", cache miss\n", __func__, request.hash);
+            response.result = 0;
+            return true;
+        }
+        ggml_backend_tensor_set(tensor, buf.data(), request.offset + nr, buf.size());
+    }
+#else
     ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
+#endif
     response.result = 1;
     return true;
 }
@@ -2276,6 +2529,9 @@ static bool comm_caps_handshake(const socket_ptr & peer, bool recv_first) {
 // so it gets the same transport upgrades (e.g. RDMA).
 bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response) {
     response.ok = 0;
+#ifdef __EMSCRIPTEN__
+    return true; // unsupported
+#endif
     if (request.device >= backends.size() || request.world < 2 || request.rank >= request.world) {
         return true;
     }
@@ -2639,6 +2895,9 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
     // Activate transport upgrade using client's caps
     sock->update_caps(req.conn_caps);
     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
+#ifdef __EMSCRIPTEN__
+    uint64_t n_requests = 0;
+#endif
     while (true) {
         if (!sock->recv_data(&cmd, 1)) {
             break;
@@ -2649,6 +2908,13 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             break;
         }
         LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
+#ifdef __EMSCRIPTEN__
+        // progress indicator for browsers
+        if (++n_requests % 100 == 0) {
+            printf("Handling requests\n");
+            fflush(stdout);
+        }
+#endif
         switch (cmd) {
             case RPC_CMD_HELLO: {
                 // HELLO command is handled above
@@ -2766,6 +3032,11 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 break;
             }
             case RPC_CMD_SET_TENSOR: {
+#ifdef __EMSCRIPTEN__
+                if (!server.set_tensor_stream(sock)) {
+                    return;
+                }
+#else
                 std::vector<uint8_t> input;
                 if (!recv_msg(sock, input)) {
                     return;
@@ -2773,6 +3044,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 if (!server.set_tensor(input)) {
                     return;
                 }
+#endif
                 break;
             }
             case RPC_CMD_SET_TENSOR_2D: {
@@ -2968,7 +3240,9 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         return;
     }
 
-#ifdef GGML_RPC_RDMA
+#if defined(__EMSCRIPTEN__)
+    LOG_INFO("  transport      : WebRTC\n");
+#elif defined(GGML_RPC_RDMA)
     LOG_INFO("  transport      : TCP (RDMA auto-negotiate enabled)\n");
 #else
     LOG_INFO("  transport      : TCP\n");
@@ -3028,11 +3302,19 @@ static void ggml_backend_rpc_device_get_props(ggml_backend_dev_t dev, struct ggm
     props->description = ggml_backend_rpc_device_get_description(dev);
     props->type        = ggml_backend_rpc_device_get_type(dev);
     ggml_backend_rpc_device_get_memory(dev, &props->memory_free, &props->memory_total);
+#ifdef __EMSCRIPTEN__
+    // requests are processed synchronously in browsers (see rpc_dispatcher::submit) so don't
+    // advertise async/events; this also keeps the scheduler from enabling pipeline parallelism,
+    // which was observed to hang with multiple peers
+    const bool async = false;
+#else
+    const bool async = true;
+#endif
     props->caps = {
-        /* .async                 = */ true,
+        /* .async                 = */ async,
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ false,
-        /* .events                = */ true,
+        /* .events                = */ async,
         /* .mmap_support          = */ true,
     };
 }
@@ -3162,6 +3444,12 @@ static void ggml_backend_rpc_comm_free(void * comm_ctx_v) {
 }
 
 static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_backends) {
+#ifdef __EMSCRIPTEN__
+    // peers can't connect each other by host:port
+    GGML_UNUSED(backends);
+    GGML_UNUSED(n_backends);
+    return nullptr;
+#endif
     if (n_backends < 2 || std::getenv("GGML_RPC_NO_COMM") != nullptr) {
         return nullptr;
     }

@@ -5286,6 +5286,16 @@ static const struct ggml_backend_reg_i ggml_backend_webgpu_reg_i = {
 
 /* End GGML Backend Registration Interface */
 
+#ifdef __EMSCRIPTEN__
+EM_ASYNC_JS(int, check_webgpu_available, (), {
+    if (!('gpu' in navigator)) {
+        return 0;
+    }
+    const a = await navigator.gpu.requestAdapter();
+    return (a == null) ? 0 : 1;
+})
+#endif
+
 ggml_backend_reg_t ggml_backend_webgpu_reg() {
     WEBGPU_LOG_DEBUG("ggml_backend_webgpu_reg()");
 
@@ -5308,6 +5318,14 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
     if (ctx->webgpu_global_ctx != nullptr && ctx->webgpu_global_ctx->instance != nullptr) {
         return &reg;
     }
+
+#ifdef __EMSCRIPTEN__
+    // Don't touch WebGPU APIs if the browser doesn't support it
+    if (!check_webgpu_available()) {
+        WEBGPU_LOG_DEBUG("WebGPU is not available\n");
+        return &reg;
+    }
+#endif
 
     wgpu::InstanceDescriptor               instance_descriptor{};
     std::vector<wgpu::InstanceFeatureName> instance_features = { wgpu::InstanceFeatureName::TimedWaitAny };

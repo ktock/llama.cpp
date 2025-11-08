@@ -958,7 +958,20 @@ static size_t gguf_file_reader_callback(void * userdata, void * output, uint64_t
         reader.offset = offset;
     }
 
-    const size_t nread = fread(static_cast<uint8_t *>(output), 1, len, reader.file);
+    size_t nread = 0;
+    while (nread < len) {
+        errno = 0;
+        const size_t n = fread(static_cast<uint8_t *>(output) + nread, 1, len - nread, reader.file);
+        nread += n;
+        if (n == 0) {
+            // retry if the data isn't available yet (e.g. being fetched by the browser)
+            if (errno == EAGAIN) {
+                clearerr(reader.file);
+                continue;
+            }
+            break;
+        }
+    }
     reader.offset += nread;
     return nread;
 }
