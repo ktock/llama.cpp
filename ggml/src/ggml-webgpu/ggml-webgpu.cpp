@@ -89,6 +89,7 @@ static inline uint32_t ggml_webgpu_u32_from_f32(float value) {
 #define WEBGPU_DEFAULT_COMMAND_SUBMIT_BATCH_SIZE 64u
 #define WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN      10u
 #define WEBGPU_RUNTIME_WAIT_TIMEOUT_MS           30000u
+#define WEBGPU_MAX_PENDING_WRITE_BYTES           (256u * 1024u * 1024u)
 #define WEBGPU_RUNTIME_WAIT_TIMEOUT_NS           (WEBGPU_RUNTIME_WAIT_TIMEOUT_MS * 1e6)
 #define WEBGPU_PARAMS_BUF_SIZE_BYTES             128  // enough for 32 parameters
 #define WEBGPU_SET_ROWS_ERROR_BUF_SIZE_BYTES     4
@@ -192,6 +193,10 @@ struct webgpu_global_context_struct {
     wgpu::Queue    queue;
     uint32_t       command_submit_batch_size = WEBGPU_DEFAULT_COMMAND_SUBMIT_BATCH_SIZE;
     uint32_t       max_inflight_batches      = UINT32_MAX;
+#ifdef __EMSCRIPTEN__
+    // bytes written with WriteBuffer since the queue was last waited on
+    size_t         pending_write_bytes       = 0;
+#endif
 
     webgpu_capabilities  capabilities;
     // Shared buffer to move data from device to host
@@ -3987,6 +3992,16 @@ static void ggml_backend_webgpu_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     if (size > 0) {
         buf_ctx->global_ctx->queue.WriteBuffer(buf_ctx->buffer, total_offset, data, (size / 4) * 4);
+#ifdef __EMSCRIPTEN__
+        // In browsers, the written data is kept in the page's memory until the queue is flushed.
+        // Wait on the queue periodically so that loading a large model doesn't accumulate all of it
+        // in host memory and push it to the GPU at once (which can fail with out of memory).
+        buf_ctx->global_ctx->pending_write_bytes += size;
+        if (buf_ctx->global_ctx->pending_write_bytes >= WEBGPU_MAX_PENDING_WRITE_BYTES) {
+            ggml_backend_webgpu_wait_queue(buf_ctx->global_ctx);
+            buf_ctx->global_ctx->pending_write_bytes = 0;
+        }
+#endif
     }
 
     if (size % 4 != 0) {
